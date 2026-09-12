@@ -739,29 +739,29 @@ def teacher_tab_attendance_records():
         })
 
 
-        df = pd.DataFrame(data)
+    df = pd.DataFrame(data)
 
-        summary = (
-            df.groupby(['ts_group' , 'Time' , 'Subject Code' , 'Subject'])
+    summary = (
+        df.groupby(['ts_group' , 'Time' , 'Subject Code' , 'Subject'])
             .agg(
-                Present_Count = ('is_present' , 'sum'),
-                Total_Count = ('is_present' , 'count')
-            ).reset_index()
+            Present_Count = ('is_present' , 'sum'), 
+            Total_Count = ('is_present' , 'count')
+        ).reset_index()
 
         )  
 
-        summary['Attendance Stats'] = (
-            "✅" + summary['Present_Count'].astype(str)+" /" + summary["Total_Count"].astype(str) + 'Students'
+    summary['Attendance Stats'] = (
+        "✅" + summary['Present_Count'].astype(str)+" /" + summary["Total_Count"].astype(str) + 'Students'
         )      
 
-        display_df = (
-            summary
+    display_df = (
+        summary
             .sort_values(by='ts_group', ascending=False)
             [['Time', 'Subject', 'Subject Code', 'Attendance Stats']]
         ) 
 
 
-        st.dataframe(display_df , width='stretch' , hide_index = True)
+    st.dataframe(display_df , width='stretch' , hide_index = True)
 
 
 

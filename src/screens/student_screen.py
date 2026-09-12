@@ -22,18 +22,14 @@ from src.pipelines.voice_pipeline import get_voice_embedding
 
 from src.Database.db import (
     get_all_students,
-    create_student,  
+    create_student,
     get_student_subjects,
     get_student_attendance,
     unenroll_student_to_subject
 )
 
-
-from src.components.dialog_enroll import enroll_dialog 
+from src.components.dialog_enroll import enroll_dialog
 from src.components.subject_card import subject_card
-
-
-
 
 
 # =========================================================
@@ -43,102 +39,188 @@ from src.components.subject_card import subject_card
 def student_dashboard():
 
     student_data = st.session_state.student_data
-    student_id = student_data['student_id']
+    student_id = student_data["student_id"]
+
+    # -----------------------------------------------------
+    # Header + Welcome
+    # -----------------------------------------------------
+
     c1, c2 = st.columns(
         2,
         vertical_alignment="center",
-         gap="xxlarge"
+        gap="xxlarge"
     )
-    
-        # -------------------------
-        # Header
-        # -------------------------
-    
-    with c1:
-            header_dashboard()
-    
-        # -------------------------
-        # Welcome + Logout
-        # -------------------------
-    
-    with c2:
-    
-            st.subheader(
-                f"Welcome, {student_data['name']}"
-            )
-    
-            if st.button(
-                "Logout",
-                type="secondary",
-                key="teacher_dashboard_logout",
-                shortcut="control+backspace"
-            ):
-    
-                st.session_state.pop(
-                    "teacher_data",
-                    None
-                )
-    
-                st.session_state["is_logged_in"] = False
-                st.session_state["user_role"] = None
-                st.session_state["current_teacher_tab"] = "take_attendance"
-                del st.session_state.student_data
 
-    
-                st.rerun()
-    
+    with c1:
+        header_dashboard()
+
+    with c2:
+
+        st.subheader(
+            f"Welcome, {student_data['name']}"
+        )
+
+        if st.button(
+            "Logout",
+            type="secondary",
+            key="student_dashboard_logout",
+            shortcut="control+backspace"
+        ):
+
+            st.session_state.pop(
+                "student_data",
+                None
+            )
+
+            st.session_state.pop(
+                "teacher_data",
+                None
+            )
+
+            st.session_state["is_logged_in"] = False
+            st.session_state["user_role"] = None
+            st.session_state["login_type"] = None
+
+            st.rerun()
+
     st.space()
 
+    # -----------------------------------------------------
+    # Subjects Header
+    # -----------------------------------------------------
 
-    c1 , c2 = st.columns(2)
+    c1, c2 = st.columns(2)
 
     with c1:
         st.header("Your Enrolled Subjects")
+
     with c2:
-        if st.button("Enroll in Subject" , type = "primary" , width='stretch'):
+
+        if st.button(
+            "Enroll in Subject",
+            type="primary",
+            width="stretch"
+        ):
             enroll_dialog()
 
     st.divider()
 
-    with st.spinner('Loading your enrolled subjects..'):
-        subjects = get_student_subjects(student_id)
-        logs = get_student_attendance(student_id)        
+    # -----------------------------------------------------
+    # Load Subjects + Attendance
+    # -----------------------------------------------------
+
+    with st.spinner(
+        "Loading your enrolled subjects.."
+    ):
+
+        subjects = get_student_subjects(
+            student_id
+        )
+
+        logs = get_student_attendance(
+            student_id
+        )
+
+    # -----------------------------------------------------
+    # Attendance Statistics
+    # -----------------------------------------------------
 
     stats_map = {}
 
     for log in logs:
-            sid = log['subject_id']
 
-            if sid not in stats_map:
-                stats_map[sid] = {"total":0, "attended": 0}
+        sid = log["subject_id"]
 
-            stats_map[sid]['total'] +=1
+        if sid not in stats_map:
 
-            if logs.get('is_present'):
-                stats_map[sid]['attended'] += 1
+            stats_map[sid] = {
+                "total": 0,
+                "attended": 0
+            }
+
+        # Total classes
+        stats_map[sid]["total"] += 1
+
+        # IMPORTANT:
+        # `logs` is a list.
+        # `log` is one attendance record.
+        if log.get("is_present"):
+
+            stats_map[sid]["attended"] += 1
+
+    # -----------------------------------------------------
+    # Display Subjects
+    # -----------------------------------------------------
 
     cols = st.columns(2)
-    for i, sub_node in enumerate(subjects):
-            sub = sub_node['subjects']
-            sid = sub['subject_id']
 
-            stats = stats_map.get(sid,{"total":0, "attended": 0} )
-            def unenroll_btn():
-                if st.button("Unenroll from this course", type="tertiary", width="stretch" , icon=":material/delete_forever:"):
-                    unenroll_student_to_subject(student_id , sid)
-                    st.toast(f"Unenrolled from {sub['name']} sucessfully")
-                    st.rerun()
-            with cols[i % 2]:
-                subject_card(
-                    name = sub['name'],
-                    code = sub['subject_code'],
-                    section = sub['section'],
-                    stats = [
-                        ('📅', 'Total', stats['total']),
-                        ('✅', 'Attended', stats['attended'])],
-                        footer_callback=unenroll_btn
+    for i, sub_node in enumerate(subjects):
+
+        sub = sub_node["subjects"]
+
+        sid = sub["subject_id"]
+
+        stats = stats_map.get(
+            sid,
+            {
+                "total": 0,
+                "attended": 0
+            }
+        )
+
+        # -------------------------------------------------
+        # Unenroll Button
+        # -------------------------------------------------
+
+        def unenroll_btn():
+
+            if st.button(
+                "Unenroll from this course",
+                type="tertiary",
+                width="stretch",
+                icon=":material/delete_forever:",
+                key=f"unenroll_btn_{sid}"          
+            ):
+
+                unenroll_student_to_subject(
+                    student_id,
+                    sid
                 )
 
+                st.toast(
+                    f"Unenrolled from {sub['name']} successfully"
+                )
+
+                st.rerun()
+
+        # -------------------------------------------------
+        # Subject Card
+        # -------------------------------------------------
+
+        with cols[i % 2]:
+
+            subject_card(
+                name=sub["name"],
+                code=sub["subject_code"],
+                section=sub["section"],
+                stats=[
+                    (
+                        "📅",
+                        "Total",
+                        stats["total"]
+                    ),
+                    (
+                        "✅",
+                        "Attended",
+                        stats["attended"]
+                    )
+                ],
+                footer_callback=unenroll_btn
+            )
+
+    # -----------------------------------------------------
+    # Footer
+    # -----------------------------------------------------
 
     footer_dashboard()
 
@@ -177,6 +259,7 @@ def student_screen():
     )
 
     with c1:
+
         header_dashboard()
 
     with c2:
@@ -188,9 +271,20 @@ def student_screen():
             shortcut="control+backspace"
         ):
 
-            st.session_state.pop("student_data", None)
-            st.session_state.pop("is_logged_in", None)
-            st.session_state.pop("user_role", None)
+            st.session_state.pop(
+                "student_data",
+                None
+            )
+
+            st.session_state.pop(
+                "is_logged_in",
+                None
+            )
+
+            st.session_state.pop(
+                "user_role",
+                None
+            )
 
             st.session_state["login_type"] = None
 
@@ -203,6 +297,7 @@ def student_screen():
     # =====================================================
 
     if "show_student_registration" not in st.session_state:
+
         st.session_state.show_student_registration = False
 
     # =====================================================
@@ -211,7 +306,9 @@ def student_screen():
 
     if not st.session_state.show_student_registration:
 
-        st.subheader("Login using Face Recognition")
+        st.subheader(
+            "Login using Face Recognition"
+        )
 
         photo_source = st.camera_input(
             "Position Your Face in Center",
@@ -222,14 +319,24 @@ def student_screen():
 
             try:
 
+                # -----------------------------------------
+                # Convert Image
+                # -----------------------------------------
+
                 img = np.array(
-                    Image.open(photo_source)
+                    Image.open(photo_source).convert("RGB")
                 )
 
-                with st.spinner("AI is Scanning..."):
+                # -----------------------------------------
+                # Face Recognition
+                # -----------------------------------------
 
-                    detected, all_ids, num_faces = predict_attendance(
-                        img
+                with st.spinner(
+                    "AI is Scanning..."
+                ):
+
+                    detected, all_ids, num_faces = (
+                        predict_attendance(img)
                     )
 
                 # -----------------------------------------
@@ -270,13 +377,17 @@ def student_screen():
                             detected.keys()
                         )[0]
 
-                        all_students = get_all_students()
+                        all_students = (
+                            get_all_students()
+                        )
 
                         student = next(
                             (
                                 s
                                 for s in all_students
-                                if s.get("student_id") == student_id
+                                if s.get(
+                                    "student_id"
+                                ) == student_id
                             ),
                             None
                         )
@@ -285,12 +396,17 @@ def student_screen():
 
                             st.session_state.is_logged_in = True
 
-                            st.session_state.user_role = "student"
+                            st.session_state.user_role = (
+                                "student"
+                            )
 
-                            st.session_state.student_data = student
+                            st.session_state.student_data = (
+                                student
+                            )
 
                             st.toast(
-                                f"Welcome Back {student['name']}"
+                                f"Welcome Back "
+                                f"{student['name']}"
                             )
 
                             time.sleep(1)
@@ -300,7 +416,8 @@ def student_screen():
                         else:
 
                             st.warning(
-                                "Student record not found in database."
+                                "Student record not found "
+                                "in database."
                             )
 
                     # -------------------------------------
@@ -314,9 +431,13 @@ def student_screen():
                             "You can register as a new student."
                         )
 
-                        st.session_state.show_student_registration = True
+                        st.session_state.show_student_registration = (
+                            True
+                        )
 
-                        st.session_state.student_registration_image = img
+                        st.session_state.student_registration_image = (
+                            img
+                        )
 
                         st.rerun()
 
@@ -334,7 +455,9 @@ def student_screen():
 
         with st.container(border=True):
 
-            st.header("Register Your Profile")
+            st.header(
+                "Register Your Profile"
+            )
 
             st.write(
                 "Your face was not found in our database. "
@@ -429,8 +552,8 @@ def student_screen():
                             # Generate Face Embedding
                             # ---------------------------------
 
-                            encodings = get_face_embeddings(
-                                img
+                            encodings = (
+                                get_face_embeddings(img)
                             )
 
                             if not encodings:
@@ -442,7 +565,9 @@ def student_screen():
 
                                 return
 
-                            face_emb = encodings[0].tolist()
+                            face_emb = (
+                                encodings[0].tolist()
+                            )
 
                             # ---------------------------------
                             # Generate Voice Embedding
@@ -454,12 +579,16 @@ def student_screen():
 
                                 try:
 
-                                    audio_bytes = audio_data.read()
+                                    audio_bytes = (
+                                        audio_data.read()
+                                    )
 
                                     if audio_bytes:
 
-                                        voice_emb = get_voice_embedding(
-                                            audio_bytes
+                                        voice_emb = (
+                                            get_voice_embedding(
+                                                audio_bytes
+                                            )
                                         )
 
                                 except Exception as e:
@@ -474,10 +603,12 @@ def student_screen():
                             # Create Student
                             # ---------------------------------
 
-                            response_data = create_student(
-                                new_name.strip(),
-                                face_embedding=face_emb,
-                                voice_embedding=voice_emb
+                            response_data = (
+                                create_student(
+                                    new_name.strip(),
+                                    face_embedding=face_emb,
+                                    voice_embedding=voice_emb
+                                )
                             )
 
                             # ---------------------------------
@@ -488,15 +619,21 @@ def student_screen():
 
                                 train_classifier()
 
-                                st.session_state.is_logged_in = True
+                                st.session_state.is_logged_in = (
+                                    True
+                                )
 
-                                st.session_state.user_role = "student"
+                                st.session_state.user_role = (
+                                    "student"
+                                )
 
                                 st.session_state.student_data = (
                                     response_data[0]
                                 )
 
-                                st.session_state.show_student_registration = False
+                                st.session_state.show_student_registration = (
+                                    False
+                                )
 
                                 st.session_state.pop(
                                     "student_registration_image",
@@ -515,7 +652,8 @@ def student_screen():
                             else:
 
                                 st.error(
-                                    "Student profile could not be created."
+                                    "Student profile could not "
+                                    "be created."
                                 )
 
                         except Exception as e:
@@ -533,7 +671,9 @@ def student_screen():
                 key="cancel_student_registration_btn"
             ):
 
-                st.session_state.show_student_registration = False
+                st.session_state.show_student_registration = (
+                    False
+                )
 
                 st.session_state.pop(
                     "student_registration_image",
@@ -542,10 +682,10 @@ def student_screen():
 
                 st.rerun()
 
-    st.space()
-
     # -----------------------------------------------------
     # Footer
     # -----------------------------------------------------
+
+    st.space()
 
     footer_dashboard()

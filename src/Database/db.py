@@ -155,7 +155,7 @@ def get_teacher_subject(teacher_id):
 
     for subject in subjects:
 
-        subject_id = subject.get("id")
+        subject_id = subject.get("subject_id")
 
         subject["total_students"] = 0
         subject["total_classes"] = 0
