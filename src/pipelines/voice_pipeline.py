@@ -1,10 +1,18 @@
+import io
+import logging
+
+import librosa
+import numpy as np
+import streamlit as st
 from resemblyzer import VoiceEncoder, preprocess_wav
 
-import numpy as np
-import io
-import librosa
+logger = logging.getLogger(__name__)
 
-import streamlit as st
+SAMPLE_RATE = 16000
+MIN_SEGMENT_SECONDS = 1.5
+SILENCE_TOP_DB = 30
+MATCH_THRESHOLD = 0.75  # Calibrate with real recordings.
+MARGIN = 0.05  # Minimum gap between the best and second-best scores.
 
 
 @st.cache_resource
@@ -12,126 +20,97 @@ def load_voice_encoder():
     return VoiceEncoder()
 
 
+def _load_audio(audio_bytes):
+    audio, _ = librosa.load(io.BytesIO(audio_bytes), sr=SAMPLE_RATE, mono=True)
+    return audio
+
+
+def _embed(encoder, audio):
+    wav = preprocess_wav(audio, source_sr=SAMPLE_RATE)
+    if wav.size == 0:
+        return None
+    return encoder.embed_utterance(wav)
+
+
+def _normalize(vec):
+    vec = np.asarray(vec, dtype=np.float64)
+    norm = np.linalg.norm(vec)
+    return vec / norm if norm > 0 else vec
+
+
 def get_voice_embedding(audio_bytes):
+    """Return an embedding list from audio bytes, or None on failure."""
     try:
         encoder = load_voice_encoder()
-
-        # Load audio at 16 kHz
-        audio, sr = librosa.load(
-            io.BytesIO(audio_bytes),
-            sr=16000,
-            mono=True
-        )
-
-        # Resemblyzer preprocessing
-        wav = preprocess_wav(audio, source_sr=sr)
-
-        # Generate 256-dimensional voice embedding
-        embedding = encoder.embed_utterance(wav)
-
-        return embedding.tolist()
-
-    except Exception as e:
-        st.error(f"Voice recognition error: {e}")
+        emb = _embed(encoder, _load_audio(audio_bytes))
+        return None if emb is None else emb.tolist()
+    except Exception:
+        logger.exception("Voice embedding generation failed")
+        st.error("Voice processing failed. Please record again.")
         return None
 
 
-def identify_speaker(new_embedding, candidates_dict, threshold=0.65):
+def identify_speaker(embedding, candidates, threshold=MATCH_THRESHOLD):
+    """Return (student_id, score), or (None, best_score) when no speaker matches."""
+    if embedding is None or not candidates:
+        return None, 0.0
 
-    if new_embedding is None or not candidates_dict:
-        return None, 0.0, 0
+    query = _normalize(embedding)
+    scores = {
+        sid: float(np.dot(query, _normalize(emb)))
+        for sid, emb in candidates.items()
+        if emb is not None
+    }
+    if not scores:
+        return None, 0.0
 
-    new_embedding = np.array(new_embedding)
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    best_sid, best_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else -1.0
 
-    best_sid = None
-    best_score = -1.0
+    if best_score >= threshold and best_score - second_score >= MARGIN:
+        return best_sid, best_score
+    return None, best_score
 
-    for sid, stored_embedding in candidates_dict.items():
 
-        if stored_embedding is None:
+def process_bulk_audio(audio_bytes, candidates, threshold=MATCH_THRESHOLD):
+    """Return detected speakers and skipped count; results is None if audio is unusable."""
+    try:
+        encoder = load_voice_encoder()
+        audio = _load_audio(audio_bytes)
+    except Exception:
+        logger.exception("Bulk audio load failed")
+        st.error("Could not load the audio. Please record again.")
+        return None, 0
+
+    min_len = int(MIN_SEGMENT_SECONDS * SAMPLE_RATE)
+    intervals = [
+        (start, end)
+        for start, end in librosa.effects.split(audio, top_db=SILENCE_TOP_DB)
+        if end - start >= min_len
+    ]
+    if not intervals:
+        return None, 0
+
+    results = {}
+    skipped = 0
+    processed = 0
+
+    for start, end in intervals:
+        try:
+            emb = _embed(encoder, audio[start:end])
+        except Exception:
+            logger.exception("Segment embedding failed")
+            skipped += 1
             continue
 
-        stored_embedding = np.array(stored_embedding)
+        if emb is None:
+            skipped += 1
+            continue
 
-        # Cosine similarity
-        similarity = np.dot(
-            new_embedding,
-            stored_embedding
-        ) / (
-            np.linalg.norm(new_embedding)
-            * np.linalg.norm(stored_embedding)
-        )
+        processed += 1
+        sid, score = identify_speaker(emb, candidates, threshold)
+        if sid is not None and score > results.get(sid, -1.0):
+            results[sid] = score
 
-        if similarity > best_score:
-            best_score = similarity
-            best_sid = sid
-
-    # Threshold check AFTER checking all candidates
-    if best_score >= threshold:
-        return best_sid, best_score, 1
-
-    return None, best_score, 0
-
-
-def process_bulk_audio(
-    audio_bytes,
-    candidates_dict,
-    threshold=0.65
-):
-
-    try:
-
-        encoder = load_voice_encoder()
-
-        audio, sr = librosa.load(
-            io.BytesIO(audio_bytes),
-            sr=16000,
-            mono=True
-        )
-
-        # Detect non-silent portions
-        segments = librosa.effects.split(
-            audio,
-            top_db=30
-        )
-
-        identified_results = {}
-
-        for start, end in segments:
-
-            # Ignore very short segments
-            if (end - start) < sr * 0.5:
-                continue
-
-            segment_audio = audio[start:end]
-
-            # Resemblyzer preprocessing
-            wav = preprocess_wav(
-                segment_audio,
-                source_sr=sr
-            )
-
-            # Generate embedding
-            embedding = encoder.embed_utterance(wav)
-
-            sid, score, matched = identify_speaker(
-                embedding,
-                candidates_dict,
-                threshold
-            )
-
-            if matched and sid is not None:
-
-                if (
-                    sid not in identified_results
-                    or score > identified_results[sid]
-                ):
-                    identified_results[sid] = score
-
-        return identified_results
-
-    except Exception as e:
-
-        st.error(f"Bulk process error: {e}")
-
-        return {}
+    return (results if processed else None), skipped

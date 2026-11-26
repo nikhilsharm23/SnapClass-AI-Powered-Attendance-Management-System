@@ -1,24 +1,26 @@
 import streamlit as st
 
-def header_home():
-    logo_url = "https://i.ibb.co/YTYGn5qV/logo.png"
 
-    # margin-top aur margin-bottom ko 5px kar diya gaya hai aur <br/> hata diya hai
-    st.markdown(f"""
-        <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; margin-bottom:5px; margin-top:5px;">
-            <img src='{logo_url}' style='height:80px;' />
-            <h2 style='text-align:center; color:#E0E3FF; margin-top:5px; margin-bottom:5px;'>SNAP CLASS</h2>
+def header_home():
+    st.markdown(
+        """
+        <div style="text-align:center; padding:1.3rem 0 .6rem;">
+          <div style="font-size:2.6rem; line-height:1;">✦</div>
+          <div style="font-size:1rem; font-weight:750; letter-spacing:.22em; color:#536dfe; margin-top:.6rem;">SNAPCLASS</div>
+          <div style="font-size:.92rem; color:#68738d; margin-top:.45rem;">Smarter attendance, simpler classes.</div>
         </div>
-        """, unsafe_allow_html=True)
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def header_dashboard():
-    logo_url = "https://i.ibb.co/YTYGn5qV/logo.png"
-
-    # margin-top aur margin-bottom ko 5px kar diya gaya hai aur <br/> hata diya hai
-    st.markdown(f"""
-        <div style="display:flex;  align-items:center; justify-content:center; gap:10px;">
-            <img src='{logo_url}' style='height:90px;' />
-            <h3 style='text-align:left; color:#5865F2; margin-top:5px; margin-bottom:5px;'>SNAP<br/> CLASS</h3>
+    st.markdown(
+        """
+        <div style="display:flex; align-items:center; gap:.65rem; padding:.3rem 0;">
+          <div style="display:grid; place-items:center; width:2.7rem; height:2.7rem; border-radius:14px; background:#536dfe; color:white; font-size:1.25rem; font-weight:800;">S</div>
+          <div style="font-size:1.05rem; font-weight:800; letter-spacing:.12em; color:#17213b;">SNAPCLASS</div>
         </div>
-        """, unsafe_allow_html=True)
+        """,
+        unsafe_allow_html=True,
+    )

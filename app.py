@@ -1,4 +1,5 @@
 import streamlit as st
+from src.pipelines.photo_hub import is_valid, save_upload
 
 from src.screens.home_screen import home_screen
 from src.screens.student_screen import student_screen
@@ -8,9 +9,39 @@ from src.components.dialog_auto_enroll import auto_enroll_dialog
 
 def main():
     st.set_page_config(
-        page_title='SnapClass - Making Attendence faster using AI',
-        page_icon="https://i.ibb.co/YTYGn5qV/logo.png"
+        page_title='SnapClass - Smart Attendance',
+        page_icon="📚",
+        layout="wide"
     )
+
+    # Phone upload links open this same Streamlit app in a separate session.
+    upload_token = st.query_params.get("upload")
+    if upload_token:
+        st.title("Send Class Photos")
+        if not is_valid(upload_token):
+            st.error("This upload link has expired. Ask your teacher to start a new session.")
+            st.stop()
+
+        st.caption("Choose photos or take a picture, then tap Upload Photos.")
+        camera_photo = st.camera_input("Take a class photo", key="phone_photo_camera")
+        uploaded_photos = st.file_uploader(
+            "Choose photos", type=["jpg", "jpeg", "png"],
+            accept_multiple_files=True, key="phone_photo_files",
+        )
+        if st.button("Upload Photos", type="primary", width="stretch", key="phone_photo_submit"):
+            items = []
+            if camera_photo is not None:
+                items.append(("camera.jpg", camera_photo.getvalue()))
+            items.extend((photo.name, photo.getvalue()) for photo in (uploaded_photos or []))
+            if not items:
+                st.warning("Take a photo or choose at least one image first.")
+            else:
+                saved = sum(save_upload(upload_token, name, data) for name, data in items)
+                if saved:
+                    st.success(f"{saved} photo(s) sent to your teacher.")
+                else:
+                    st.error("Upload link expired. Ask your teacher to start a new session.")
+        st.stop()
     
 
     # =====================================================

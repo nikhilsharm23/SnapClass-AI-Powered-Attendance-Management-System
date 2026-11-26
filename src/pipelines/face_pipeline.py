@@ -1,276 +1,147 @@
+import json
+
 import dlib
-import numpy as np
 import face_recognition_models
-from sklearn.svm import SVC
+import numpy as np
 import streamlit as st
+from PIL import Image, ImageOps
+from scipy.optimize import linear_sum_assignment
 
-from src.Database.db import get_all_students
+from src.Database.db import get_face_rows
 
+MATCH_THRESHOLD = 0.6
+MAX_REASSIGNMENT_GAP = 0.08
+EMBEDDING_SIZE = 128
+MAX_DETECTION_DIMENSION = 1920
 
-# =========================================================
-# LOAD DLIB MODELS
-# =========================================================
 
 @st.cache_resource
 def load_dlib_models():
-
     detector = dlib.get_frontal_face_detector()
-
-    sp = dlib.shape_predictor(
-        face_recognition_models.pose_predictor_model_location()
-    )
-
+    sp = dlib.shape_predictor(face_recognition_models.pose_predictor_model_location())
     facerec = dlib.face_recognition_model_v1(
         face_recognition_models.face_recognition_model_location()
     )
-
     return detector, sp, facerec
 
 
-# =========================================================
-# GET FACE EMBEDDINGS
-# =========================================================
-
-def get_face_embeddings(image_np):
-
+def get_face_embeddings(image_rgb, upsample=0):
     detector, sp, facerec = load_dlib_models()
-
-    faces = detector(image_np, 1)
-
-    encodings = []
-
-    for face in faces:
-
-        shape = sp(image_np, face)
-
-        face_descriptor = facerec.compute_face_descriptor(
-            image_np,
-            shape
+    if isinstance(image_rgb, Image.Image):
+        image_rgb = np.asarray(ImageOps.exif_transpose(image_rgb).convert("RGB"))
+    image_rgb = np.ascontiguousarray(image_rgb, dtype=np.uint8)
+    height, width = image_rgb.shape[:2]
+    scale = min(1.0, MAX_DETECTION_DIMENSION / max(height, width))
+    if scale < 1.0:
+        detect_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        scale_x = detect_size[0] / width
+        scale_y = detect_size[1] / height
+        detection_image = np.asarray(
+            Image.fromarray(image_rgb).resize(detect_size, Image.Resampling.BILINEAR)
         )
+    else:
+        detection_image = image_rgb
 
-        encoding = np.array(
-            face_descriptor,
-            dtype=np.float64
-        )
+    detected_rectangles = detector(detection_image, upsample)
+    if scale < 1.0:
+        faces = [
+            dlib.rectangle(
+                max(0, round(face.left() / scale_x)),
+                max(0, round(face.top() / scale_y)),
+                min(width - 1, round(face.right() / scale_x)),
+                min(height - 1, round(face.bottom() / scale_y)),
+            )
+            for face in detected_rectangles
+        ]
+    else:
+        faces = detected_rectangles
+    return [
+        np.asarray(facerec.compute_face_descriptor(image_rgb, sp(image_rgb, face)), dtype=np.float64)
+        for face in faces
+    ]
 
-        encodings.append(encoding)
 
-    return encodings
+def _parse_embedding(raw):
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    arr = np.asarray(raw, dtype=np.float64)
+    return arr if arr.shape == (EMBEDDING_SIZE,) else None
 
-
-# =========================================================
-# TRAIN MODEL
-# =========================================================
 
 @st.cache_resource
-def get_trained_model():
+def get_known_faces():
+    ids, vectors, skipped = [], [], 0
 
-    X = []
-    y = []
-
-    student_db = get_all_students()
-
-    if not student_db:
-        return None
-
-    # -----------------------------------------------------
-    # Get face embeddings from database
-    # -----------------------------------------------------
-
-    for student in student_db:
-
-        embedding = student.get("face_embedding")
-        student_id = student.get("student_id")
-
-        if embedding and student_id is not None:
-
-            try:
-
-                embedding_array = np.array(
-                    embedding,
-                    dtype=np.float64
-                )
-
-                # Make sure embedding has 128 values
-                if embedding_array.shape[0] != 128:
-                    continue
-
-                X.append(embedding_array)
-                y.append(student_id)
-
-            except Exception:
-                continue
-
-    # -----------------------------------------------------
-    # No face embeddings
-    # -----------------------------------------------------
-
-    if len(X) == 0:
-
-        return None
-
-    # -----------------------------------------------------
-    # Train SVC only if there are 2+ students
-    # -----------------------------------------------------
-
-    clf = None
-
-    unique_students = list(set(y))
-
-    if len(unique_students) >= 2:
-
-        clf = SVC(
-            kernel="linear",
-            probability=True,
-            class_weight="balanced"
-        )
-
+    for row in get_face_rows():
+        sid = row.get("student_id")
+        raw = row.get("face_embedding")
+        if sid is None or not raw:
+            continue
         try:
+            vec = _parse_embedding(raw)
+        except (ValueError, TypeError):
+            vec = None
+        if vec is None:
+            skipped += 1
+            continue
+        ids.append(sid)
+        vectors.append(vec)
 
-            clf.fit(X, y)
-
-        except ValueError as e:
-
-            st.error(
-                f"Model training failed: {e}"
-            )
-
-            clf = None
-
-    # -----------------------------------------------------
-    # Return model data
-    # -----------------------------------------------------
-
-    return {
-        "clf": clf,
-        "X": X,
-        "y": y
-    }
+    matrix = np.vstack(vectors) if vectors else np.empty((0, EMBEDDING_SIZE))
+    return ids, matrix, skipped
 
 
-# =========================================================
-# RETRAIN CLASSIFIER
-# =========================================================
+def predict_attendance(pil_image, upsample=0, allowed_student_ids=None):
+    """Returns: (present_ids: set, known_ids: list, num_faces: int)"""
+    if isinstance(pil_image, Image.Image):
+        pil_image = ImageOps.exif_transpose(pil_image).convert("RGB")
+    img = np.ascontiguousarray(pil_image, dtype=np.uint8)
+    encodings = get_face_embeddings(img, upsample=upsample)
 
-def train_classifier():
+    known_ids, matrix, skipped = get_known_faces()
+    if skipped:
+        st.warning(f"{skipped} students have invalid face data and were skipped.")
 
-    # Clear cached trained model
-    get_trained_model.clear()
+    if allowed_student_ids is not None:
+        allowed = set(allowed_student_ids)
+        keep = [index for index, student_id in enumerate(known_ids) if student_id in allowed]
+        known_ids = [known_ids[index] for index in keep]
+        matrix = matrix[keep]
 
-    model_data = get_trained_model()
+    present = set()
+    if not encodings or not known_ids:
+        return present, known_ids, len(encodings)
 
-    return model_data is not None
-
-
-# =========================================================
-# FACE PREDICTION
-# =========================================================
-
-def predict_attendance(class_image_np):
-
-    # -----------------------------------------------------
-    # Detect faces
-    # -----------------------------------------------------
-
-    encodings = get_face_embeddings(
-        class_image_np
+    # Match all faces together so two people cannot both consume the same
+    # student's profile. Dummy columns allow genuinely unmatched faces.
+    distances = np.linalg.norm(
+        np.asarray(encodings, dtype=np.float64)[:, None, :] - matrix[None, :, :],
+        axis=2,
     )
-
-    detected_student = {}
-
-    num_faces = len(encodings)
-
-    # -----------------------------------------------------
-    # Load trained data
-    # -----------------------------------------------------
-
-    model_data = get_trained_model()
-
-    if not model_data:
-
-        return (
-            detected_student,
-            [],
-            num_faces
-        )
-
-    clf = model_data["clf"]
-
-    X_train = model_data["X"]
-
-    y_train = model_data["y"]
-
-    all_students = list(
-        set(y_train)
+    face_count, student_count = distances.shape
+    unmatched_cost = MATCH_THRESHOLD + 1e-4
+    costs = np.full((face_count, student_count + face_count), unmatched_cost)
+    costs[:, :student_count] = np.where(
+        distances <= MATCH_THRESHOLD,
+        distances,
+        MATCH_THRESHOLD + 1.0,
     )
+    face_indices, student_indices = linear_sum_assignment(costs)
+    for face_idx, student_idx in zip(face_indices, student_indices):
+        if student_idx >= student_count:
+            continue
+        distance = distances[face_idx, student_idx]
+        if distance > MATCH_THRESHOLD:
+            continue
 
-    if not all_students:
+        nearest_idx = int(np.argmin(distances[face_idx]))
+        # Only assign a face to a non-nearest profile when the alternatives
+        # are genuinely close; otherwise leave it unmatched instead of guessing.
+        if (
+            student_idx != nearest_idx
+            and distance - distances[face_idx, nearest_idx] > MAX_REASSIGNMENT_GAP
+        ):
+            continue
+        present.add(known_ids[student_idx])
 
-        return (
-            detected_student,
-            [],
-            num_faces
-        )
-
-    # =====================================================
-    # CHECK EACH FACE
-    # =====================================================
-
-    for encoding in encodings:
-
-        predicted_id = None
-
-        # -------------------------------------------------
-        # CASE 1: Multiple students
-        # -------------------------------------------------
-
-        if clf is not None:
-
-            predicted_id = clf.predict(
-                [encoding]
-            )[0]
-
-        # -------------------------------------------------
-        # CASE 2: Only one student
-        # -------------------------------------------------
-
-        else:
-
-            predicted_id = all_students[0]
-
-        # -------------------------------------------------
-        # Find best embedding for predicted student
-        # -------------------------------------------------
-
-        best_match_score = float("inf")
-
-        for i, student_id in enumerate(y_train):
-
-            if student_id != predicted_id:
-                continue
-
-            stored_embedding = X_train[i]
-
-            distance = np.linalg.norm(
-                stored_embedding - encoding
-            )
-
-            if distance < best_match_score:
-
-                best_match_score = distance
-
-        # -------------------------------------------------
-        # FACE MATCH THRESHOLD
-        # -------------------------------------------------
-
-        resemblance_threshold = 0.60
-
-        if best_match_score <= resemblance_threshold:
-
-            detected_student[predicted_id] = True
-
-    return (
-        detected_student,
-        all_students,
-        num_faces
-    )
+    return present, known_ids, len(encodings)

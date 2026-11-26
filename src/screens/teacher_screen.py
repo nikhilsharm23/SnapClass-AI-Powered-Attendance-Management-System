@@ -1,48 +1,40 @@
+
+import io
+
+import pandas as pd
 import streamlit as st
+from PIL import Image, ImageOps
 
 from src.ui.base_layout import (
     style_background_dashboard,
     style_base_layout
 )
-
-import pandas as pd
-from datetime import datetime
 from src.components.header import header_dashboard
 from src.components.footer import footer_dashboard
-import numpy as np
-from src.components.dialog_voice_attendance import voice_attendance_dialog 
 from src.pipelines.face_pipeline import predict_attendance
-from src.Database.config import supabase
-
+from src.pipelines.photo_hub import take_uploads
 from src.Database.db import (
     check_teacher_exists,
     create_teacher,
     teacher_login,
     get_teacher_subject,
-    get_attendance_for_teacher
+    get_teacher_students,
+    get_attendance_for_teacher,
+    get_enrolled_students,
+    now_iso,
 )
-
-from src.pipelines.voice_pipeline import (
-    get_voice_embedding,
-    load_voice_encoder
-)
-
 from src.components.dialog_attendance_results import (
     attendance_result_dialog
 )
-
 from src.components.dialog_create_subject import (
     create_subject_dialog
 )
-
 from src.components.subject_card import (
     subject_card
 )
-
 from src.components.dialog_share_subject import (
     share_subject_dialog
 )
-
 from src.components.dialog_add_photo import (
     add_photos_dialog
 )
@@ -109,11 +101,17 @@ def teacher_dashboard():
             "Logout",
             type="secondary",
             key="teacher_dashboard_logout",
-            shortcut="control+backspace"
+            shortcut="Ctrl+Backspace",
+            help="Press Ctrl+Backspace to log out."
         ):
 
             st.session_state.pop(
                 "teacher_data",
+                None
+            )
+
+            st.session_state.pop(
+                "attendance_images",
                 None
             )
 
@@ -124,6 +122,36 @@ def teacher_dashboard():
             )
 
             st.rerun()
+
+    try:
+        enrolled_students = get_teacher_students(
+            teacher_data["teacher_id"]
+        )
+        st.metric("Students enrolled in your subjects", len(enrolled_students))
+    except Exception:
+        enrolled_students = None
+        st.metric("Students enrolled in your subjects", "—")
+        st.caption("Student list is temporarily unavailable.")
+
+    with st.expander("View student roster"):
+        if enrolled_students is None:
+            st.info("Could not load the roster right now. Please refresh and try again.")
+        elif not enrolled_students:
+            st.info("No students are enrolled in your subjects yet.")
+        else:
+            st.caption("Attendance is available only for students enrolled in the selected subject.")
+            st.dataframe(
+                [
+                    {
+                        "Student name": student["name"],
+                        "Student ID": student["student_id"],
+                        "Enrolled subject(s)": student["subjects"],
+                    }
+                    for student in enrolled_students
+                ],
+                hide_index=True,
+                width="stretch",
+            )
 
     st.space()
 
@@ -249,6 +277,94 @@ def teacher_dashboard():
 
 
 # =========================================================
+# FACE ANALYSIS HELPERS
+# =========================================================
+
+def scan_classroom_photos(images, enrolled_ids=None):
+    """Return detected student IDs with photo sources and total detected faces."""
+    found = {}
+    detected_faces = 0
+    for idx, img in enumerate(images, start=1):
+        present, _, face_count = predict_attendance(
+            img,
+            upsample=1,
+            allowed_student_ids=enrolled_ids,
+        )
+        detected_faces += face_count
+        for sid in present:
+            found.setdefault(sid, []).append(f"Photo {idx}")
+    return found, detected_faces
+
+
+def build_attendance(enrolled, found, subject_id):
+    """Builds the UI table and attendance_logs. Each scan uses one timestamp."""
+    timestamp = now_iso()
+
+    results, logs = [], []
+    for node in enrolled:
+        s = node["students"]
+        sources = found.get(s["student_id"], [])
+        present = bool(sources)
+
+        results.append({
+            "Name": s["name"],
+            "ID": s["student_id"],
+            "Sources": ", ".join(sources) if present else "-",
+            "Status": "✅ Present" if present else "❌ Absent",
+        })
+        logs.append({
+            "student_id": s["student_id"],
+            "subject_id": subject_id,
+            "timestamp": timestamp,
+            "is_present": present,
+        })
+
+    return pd.DataFrame(results), logs
+
+
+def build_records_table(records):
+    rows = []
+    for r in records:
+        subj = r.get("subjects") or {}
+        ts = r.get("timestamp")
+        rows.append({
+            "session": ts,
+            "when": ts,
+            "Subject": subj.get("name", "-"),
+            "Subject Code": subj.get("subject_code", "-"),
+            "present": bool(r.get("is_present")),
+        })
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+
+    df["when"] = pd.to_datetime(df["when"], errors="coerce", utc=True).dt.tz_convert("Asia/Kolkata")
+    df = df.dropna(subset=["when"])
+    if df.empty:
+        return df
+
+    summary = df.groupby(
+        ["session", "when", "Subject", "Subject Code"], as_index=False
+    ).agg(
+        Present=("present", "sum"),
+        Total=("present", "count"),
+    )
+
+    summary["Time"] = summary["when"].dt.strftime("%d %b %Y, %I:%M %p")
+    summary["Attendance"] = (
+        summary["Present"].astype(int).astype(str)
+        + " / "
+        + summary["Total"].astype(str)
+        + " Students"
+    )
+
+    return summary.sort_values("when", ascending=False)[
+        ["Time", "Subject", "Subject Code", "Attendance"]
+    ]
+
+
+# =========================================================
 # TAKE ATTENDANCE
 # =========================================================
 
@@ -270,7 +386,11 @@ def teacher_tab_take_attendance():
     # GET SUBJECTS
     # =====================================================
 
-    subjects = get_teacher_subject(teacher_id)
+    try:
+        subjects = get_teacher_subject(teacher_id)
+    except Exception:
+        st.error("Could not load your subjects right now. Please refresh and try again.")
+        return
 
     if not subjects:
 
@@ -322,6 +442,33 @@ def teacher_tab_take_attendance():
         subject_options[selected_subject_label]
     )
 
+    if st.session_state.get("attendance_subject_id") != selected_subject_id:
+        st.session_state.attendance_images = []
+        st.session_state.pop("attendance_photo_fingerprints", None)
+        st.session_state.pop("dialog_cam", None)
+        st.session_state.pop("dialog_upload", None)
+        st.session_state.attendance_subject_id = selected_subject_id
+
+    if st.button(
+        "Import photos sent from phone",
+        key=f"import_phone_photos_{selected_subject_id}",
+        width="stretch",
+    ):
+        try:
+            phone_photos = take_uploads(selected_subject_id)
+            for _, photo_bytes in phone_photos:
+                image = ImageOps.exif_transpose(Image.open(io.BytesIO(photo_bytes))).convert("RGB")
+                image.load()
+                st.session_state.attendance_images.append(image)
+        except Exception:
+            st.error("Could not import phone photos. Please try again.")
+        else:
+            if phone_photos:
+                st.success(f"Imported {len(phone_photos)} photo(s).")
+            else:
+                st.info("No phone photos are waiting for this subject.")
+        st.rerun()
+
     # =====================================================
     # ADDED PHOTOS
     # =====================================================
@@ -367,6 +514,9 @@ def teacher_tab_take_attendance():
             ):
 
                 st.session_state.attendance_images = []
+                st.session_state.pop("attendance_photo_fingerprints", None)
+                st.session_state.pop("dialog_cam", None)
+                st.session_state.pop("dialog_upload", None)
 
                 st.rerun()
 
@@ -384,147 +534,60 @@ def teacher_tab_take_attendance():
                 disabled=not has_photos
             ):
 
-                all_detected_ids = {}
+                try:
+                    with st.spinner("Scanning classroom photos..."):
+                        enrolled = get_enrolled_students(selected_subject_id)
+                        if enrolled:
+                            enrolled_ids = {
+                                node["students"]["student_id"]
+                                for node in enrolled
+                                if node.get("students")
+                            }
+                            found, detected_faces = scan_classroom_photos(
+                                st.session_state.attendance_images,
+                                enrolled_ids=enrolled_ids,
+                            )
+                        else:
+                            enrolled_ids = set()
+                            found, detected_faces = {}, 0
+                except Exception:
+                    st.error("Could not complete the attendance scan. Please try again.")
+                    return
 
-                # -----------------------------------------
-                # SCAN ALL PHOTOS
-                # -----------------------------------------
+                if not enrolled:
 
-                with st.spinner(
-                    "Deep Scanning classroom photos..."
-                ):
-
-                    for idx, img in enumerate(
-                        st.session_state.attendance_images
-                    ):
-
-                        img_np = np.array(
-                            img.convert("RGB")
-                        )
-
-                        detected, _, _ = predict_attendance(
-                            img_np
-                        )
-
-                        if detected:
-
-                            for sid in detected.keys():
-
-                                student_id = int(sid)
-
-                                all_detected_ids.setdefault(
-                                    student_id,
-                                    []
-                                ).append(
-                                    f"Photo {idx + 1}"
-                                )
-
-                    # -----------------------------------------
-                    # GET ENROLLED STUDENTS
-                    # -----------------------------------------
-
-                    enrolled_res = (
-                        supabase
-                        .table("subject_students")
-                        .select("*,students(*)")
-                        .eq(
-                            "subject_id",
-                            selected_subject_id
-                        )
-                        .execute()
+                    st.warning(
+                        "No students are enrolled in this course."
                     )
 
-                    enrolled_students = (
-                        enrolled_res.data
+                else:
+
+                    matched_enrolled = set(found) & enrolled_ids
+
+                    st.info(
+                        f"Detected {detected_faces} face(s); matched "
+                        f"{len(matched_enrolled)} enrolled student(s). Review the result before saving."
                     )
 
-                    # -----------------------------------------
-                    # CHECK STUDENTS
-                    # -----------------------------------------
-
-                    if not enrolled_students:
-
+                    if detected_faces == 0:
                         st.warning(
-                            "No students in this course"
+                            "No faces were detected. Try a brighter, closer, sharper photo "
+                            "with faces clearly visible."
+                        )
+                    elif not matched_enrolled:
+                        st.warning(
+                            "Faces were detected, but none matched enrolled profiles. "
+                            "Check enrollment photos and face visibility before saving."
                         )
 
-                    else:
+                    df, logs = build_attendance(
+                        enrolled,
+                        found,
+                        selected_subject_id
+                    )
 
-                        results = []
-
-                        attendance_to_log = []
-
-                        current_timestamp = (
-                            datetime.now()
-                            .strftime(
-                                "%Y-%m-%dT%H:%M:%S"
-                            )
-                        )
-
-                        # -------------------------------------
-                        # CREATE ATTENDANCE RESULT
-                        # -------------------------------------
-
-                        for node in enrolled_students:
-
-                            student = node["students"]
-
-                            sources = (
-                                all_detected_ids.get(
-                                    int(
-                                        student["student_id"]
-                                    ),
-                                    []
-                                )
-                            )
-
-                            is_present = (
-                                len(sources) > 0
-                            )
-
-                            results.append({
-                                "Name": student["name"],
-
-                                "ID": student["student_id"],
-
-                                "Sources": (
-                                    ",".join(sources)
-                                    if is_present
-                                    else "-"
-                                ),
-
-                                "Status": (
-                                    "✅ Present"
-                                    if is_present
-                                    else "❌ Absent"
-                                )
-                            })
-
-                            attendance_to_log.append({
-                                "student_id":
-                                    student["student_id"],
-
-                                "subject_id":
-                                    selected_subject_id,
-
-                                "timestamp":
-                                    current_timestamp,
-
-                                "is_present":
-                                    bool(is_present)
-                            })
-
-                        # -------------------------------------
-                        # OPEN RESULT DIALOG
-                        # -------------------------------------
-                        # IMPORTANT:
-                        # This is OUTSIDE the student loop
-                        # and photo loop.
-
-                        attendance_result_dialog(
-                            pd.DataFrame(results),
-                            attendance_to_log
-                        )
+                    st.session_state.pop("face_attendance_review", None)
+                    attendance_result_dialog(df, logs)
 
         # =================================================
         # VOICE ATTENDANCE
@@ -539,6 +602,7 @@ def teacher_tab_take_attendance():
                 icon=":material/mic:"
             ):
 
+                from src.components.dialog_voice_attendance import voice_attendance_dialog
                 voice_attendance_dialog(selected_subject_id)
 
 
@@ -673,18 +737,20 @@ def teacher_tab_manage_subjects():
 
             def share_btn(
                 name=subject_name,
-                code=subject_code
+                code=subject_code,
+                subject_id=sub.get("subject_id"),
             ):
 
                 if st.button(
                     f"Share Code: {name}",
-                    key=f"share_subject_{code}",
+                    key=f"share_subject_{subject_id or code}",
                     icon=":material/share:"
                 ):
 
                     share_subject_dialog(
                         name,
-                        code
+                        code,
+                        subject_id,
                     )
 
             # =================================================
@@ -716,56 +782,27 @@ def teacher_tab_attendance_records():
         "Attendance Records"
     )
 
+    teacher_id = st.session_state.teacher_data["teacher_id"]
 
-    teacher_id = st.session_state.teacher_data['teacher_id']
-
-    records = get_attendance_for_teacher(teacher_id)
-
-
-    if not records:
+    try:
+        df = build_records_table(get_attendance_for_teacher(teacher_id))
+    except Exception:
+        st.error("Could not load attendance records right now. Please refresh and try again.")
         return
 
-    data = []
+    if df.empty:
 
-    for r in records:
-        ts = r.get('timestamp')
+        st.info(
+            "There are no attendance records yet."
+        )
 
-        data.append({
-            "ts_group":ts.split(".")[0] if ts else None,
-            "Time": datetime.fromisoformat(ts).strftime("%Y-%m-%d %I:%M %p") if ts else "N'A",
-            "Subject":r['subjects']['name'],
-            "Subject Code":r['subjects']['subject_code'],
-            "is_present": bool(r.get('is_present' , False))
-        })
+        return
 
-
-    df = pd.DataFrame(data)
-
-    summary = (
-        df.groupby(['ts_group' , 'Time' , 'Subject Code' , 'Subject'])
-            .agg(
-            Present_Count = ('is_present' , 'sum'), 
-            Total_Count = ('is_present' , 'count')
-        ).reset_index()
-
-        )  
-
-    summary['Attendance Stats'] = (
-        "✅" + summary['Present_Count'].astype(str)+" /" + summary["Total_Count"].astype(str) + 'Students'
-        )      
-
-    display_df = (
-        summary
-            .sort_values(by='ts_group', ascending=False)
-            [['Time', 'Subject', 'Subject Code', 'Attendance Stats']]
-        ) 
-
-
-    st.dataframe(display_df , width='stretch' , hide_index = True)
-
-
-
-
+    st.dataframe(
+        df,
+        width="stretch",
+        hide_index=True
+    )
 
 
 # =========================================================
@@ -833,7 +870,7 @@ def teacher_screen_login():
             "Go back to home",
             type="secondary",
             key="teacher_login_back_button",
-            shortcut="control+backspace"
+            shortcut="Ctrl+Backspace"
         ):
 
             st.session_state[
@@ -953,6 +990,21 @@ def register_teacher(
         )
 
     # -------------------------
+    # Confirm the password before calling the database.
+    # -------------------------
+
+    if len(teacher_pass.encode("utf-8")) > 72:
+
+        return (False, "Password must be 72 bytes or fewer.")
+
+    if teacher_pass != teacher_pass_confirm:
+
+        return (
+            False,
+            "Password doesn't match"
+        )
+
+    # -------------------------
     # Check Existing Username
     # -------------------------
 
@@ -967,22 +1019,13 @@ def register_teacher(
                 "Username already taken"
             )
 
-    except Exception:
+    except Exception as e:
+
+        print(f"check_teacher_exists failed: {e}")
 
         return (
             False,
             "Unable to check username."
-        )
-
-    # -------------------------
-    # Confirm Password
-    # -------------------------
-
-    if teacher_pass != teacher_pass_confirm:
-
-        return (
-            False,
-            "Password doesn't match"
         )
 
     # -------------------------
@@ -1002,7 +1045,9 @@ def register_teacher(
             "Successfully Created! Login Now"
         )
 
-    except Exception:
+    except Exception as e:
+
+        print(f"create_teacher failed: {e}")
 
         return (
             False,
@@ -1040,7 +1085,7 @@ def teacher_screen_register():
             "Go back to home",
             type="secondary",
             key="teacher_register_back_button",
-            shortcut="control+backspace"
+            shortcut="Ctrl+Backspace"
         ):
 
             st.session_state[
